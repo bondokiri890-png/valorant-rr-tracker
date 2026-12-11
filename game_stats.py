@@ -31,6 +31,7 @@ from pathlib import Path
 from tkinter import messagebox
 
 import customtkinter as ctk
+from PIL import Image
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -260,6 +261,42 @@ def net_rr(start_index: int, start_rr: int, end_index: int, end_rr: int) -> int:
     return (end_index - start_index) * RR_THRESHOLD + (end_rr - start_rr)
 
 # ===========================================================================
+# Иконки рангов: <папка скрипта>/icons/<Название ранга>.png
+# ===========================================================================
+
+ICONS_DIR = APP_DIR / "icons"
+ICON_SIZE = 52           # кнопка ранга
+ICON_SIZE_SMALL = 22     # строка в списке выбора
+
+_icon_cache: dict[tuple[str, int], object] = {}
+
+
+def rank_icon_path(index: int) -> Path:
+    """icons/Алмаз 3.png — имя файла совпадает с названием ранга."""
+    return ICONS_DIR / f"{rank_name(index)}.png"
+
+
+def rank_icon(index: int, size: int = ICON_SIZE):
+    """CTkImage с иконкой ранга или None, если файла нет или он битый."""
+    key = (rank_name(index), int(size))
+    if key in _icon_cache:
+        return _icon_cache[key]
+
+    image = None
+    path = rank_icon_path(index)
+    if path.is_file():
+        try:
+            pil = Image.open(path).convert("RGBA")
+            pil = pil.resize((int(size), int(size)), Image.LANCZOS)
+            image = ctk.CTkImage(light_image=pil, dark_image=pil,
+                                 size=(int(size), int(size)))
+            image._pil_ref = pil        # держим PIL-объект живым
+        except Exception:
+            image = None
+    _icon_cache[key] = image
+    return image
+
+# ===========================================================================
 # Вспомогательные функции
 # ===========================================================================
 
@@ -284,14 +321,22 @@ def _to_date(value):
     return None
 
 
-def _parse_delta(text: str):
-    """' +21 ' -> 21, '-16' -> -16, '' -> 0, мусор -> None."""
+def _parse_delta(text: str, sign: int | None = None):
+    """'21' -> 21, '-16' -> -16, пусто/мусор -> None.
+
+    sign=+1/-1 — подставить этот знак, если число введено без знака.
+    Явно набранный знак (например, «-5» на победе) сохраняется как есть.
+    """
     cleaned = (text or "").strip().replace("−", "-").replace("–", "-")
     if not cleaned:
-        return 0
+        return None
     if not re.fullmatch(r"[+-]?\d{1,4}", cleaned):
         return None
-    return int(cleaned)
+    explicit = cleaned[0] in "+-"
+    value = int(cleaned)
+    if sign and not explicit:
+        value = abs(value) * (1 if sign > 0 else -1)
+    return value
 
 # ===========================================================================
 # config.json
@@ -305,11 +350,9 @@ def _default_config() -> dict:
         },
         "last_account": "Основа",
         "settings": {
-            "rr_win": 20,
-            "rr_loss": -16,
             "overlay_alpha": 0.92,
             "overlay_pos": None,
-            "overlay_locked": False,        # ← новое: сквозные клики
+            "overlay_locked": False,        # сквозные клики
         },
     }
 
@@ -350,15 +393,19 @@ def load_config() -> dict:
         for key in cfg["settings"]:
             if key in settings:
                 cfg["settings"][key] = settings[key]
-    cfg["settings"]["rr_win"] = _to_int(cfg["settings"].get("rr_win"), 20)
-    cfg["settings"]["rr_loss"] = _to_int(cfg["settings"].get("rr_loss"), -16)
+    # старые версии config.json могли хранить значения RR по умолчанию — убираем
+    for legacy in ("rr_win", "rr_loss"):
+        cfg["settings"].pop(legacy, None)
+
     try:
         cfg["settings"]["overlay_alpha"] = max(
             0.35, min(1.0, float(cfg["settings"].get("overlay_alpha", 0.92)))
         )
     except (TypeError, ValueError):
         cfg["settings"]["overlay_alpha"] = 0.92
-        cfg["settings"]["overlay_locked"] = bool(
+
+    # было случайно вложено в except — вынесли наверх
+    cfg["settings"]["overlay_locked"] = bool(
         cfg["settings"].get("overlay_locked", False)
     )
     return cfg
@@ -549,7 +596,7 @@ def rename_account_sheet(old_name: str, new_name: str) -> bool:
 class RRDialog(tk.Toplevel):
     """Мини-окно «изменение RR за матч». Enter — сохранить, Esc — отмена."""
 
-    def __init__(self, app: "GameStatsApp", win: bool, default: int):
+    def __init__(self, app: "GameStatsApp", win: bool):
         super().__init__(app.root)
         self.app = app
         self.win = win
@@ -566,8 +613,9 @@ class RRDialog(tk.Toplevel):
 
         tk.Label(body, text="ПОБЕДА" if win else "ПОРАЖЕНИЕ", bg=CARD, fg=accent,
                  font=(FONT, 11, "bold")).pack(anchor="w", padx=14, pady=(12, 0))
-        tk.Label(body, text="Изменение RR за матч", bg=CARD, fg=MUTED,
-                 font=(FONT, 9)).pack(anchor="w", padx=14, pady=(0, 8))
+        sign_hint = "+" if win else "−"
+        tk.Label(body, text=f"Изменение RR за матч (знак «{sign_hint}» подставится сам)",
+                 bg=CARD, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=14, pady=(0, 8))
 
         self.entry = tk.Entry(
             body, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat",
@@ -576,7 +624,7 @@ class RRDialog(tk.Toplevel):
             highlightcolor=accent,
         )
         self.entry.pack(fill="x", padx=14, pady=(0, 8), ipady=6)
-        self.entry.insert(0, str(default))
+        # поле остаётся пустым — курсор уже в нём, можно сразу печатать
 
         chips = tk.Frame(body, bg=CARD)
         chips.pack(fill="x", padx=14)
@@ -634,7 +682,7 @@ class RRDialog(tk.Toplevel):
         self._focus_entry()
 
     def _confirm(self) -> None:
-        value = _parse_delta(self.entry.get())
+        value = _parse_delta(self.entry.get(), sign=1 if self.win else -1)
         if value is None:
             self.entry.configure(highlightbackground=RED, highlightcolor=RED)
             self._focus_entry()
@@ -652,6 +700,89 @@ class RRDialog(tk.Toplevel):
         self._closed = True
         if self.app is not None:
             self.app._dialog = None
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+class RankPicker(ctk.CTkToplevel):
+    """Компактный список всех рангов с мини-иконками."""
+
+    def __init__(self, master, current: int, on_pick, anchor=None):
+        super().__init__(master)
+        self._on_pick = on_pick
+        self._current = int(current)
+        self._closed = False
+
+        self.title("Выбор ранга")
+        self.configure(fg_color=BG)
+        self.resizable(False, False)
+        self.transient(master)
+        self.attributes("-topmost", True)
+
+        wrap = ctk.CTkFrame(self, fg_color="transparent")
+        wrap.pack(fill="both", expand=True, padx=8, pady=8)
+
+        ctk.CTkLabel(wrap, text="Выберите ранг", text_color=MUTED,
+                     font=ctk.CTkFont(family=FONT, size=10)
+                     ).pack(anchor="w", padx=6, pady=(0, 4))
+
+        self.list = ctk.CTkScrollableFrame(wrap, fg_color="transparent",
+                                           width=240, height=372)
+        self.list.pack(fill="both", expand=True)
+
+        for index, name in enumerate(RANKS):
+            is_current = index == self._current
+            ctk.CTkButton(
+                self.list, text=name, anchor="w", height=30,
+                image=rank_icon(index, ICON_SIZE_SMALL), compound="left",
+                fg_color=ACCENT if is_current else "transparent",
+                hover_color=CARD_HOVER,
+                text_color="#08111f" if is_current else TEXT,
+                font=ctk.CTkFont(family=FONT, size=12),
+                command=lambda i=index: self._pick(i),
+            ).pack(fill="x", pady=1)
+
+        self.bind("<Escape>", lambda _e: self._close())
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        self.update_idletasks()
+        width, height = max(self.winfo_reqwidth(), 268), 430
+        if anchor is not None:
+            x = anchor.winfo_rootx()
+            y = anchor.winfo_rooty() + anchor.winfo_height() + 4
+        else:
+            x = master.winfo_rootx() + 40
+            y = master.winfo_rooty() + 80
+        x = max(0, min(x, self.winfo_screenwidth() - width - 8))
+        y = max(0, min(y, self.winfo_screenheight() - height - 8))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+        self.after(50, self._focus_self)
+
+    def _focus_self(self) -> None:
+        try:
+            self.focus_force()
+        except Exception:
+            pass
+
+    def _pick(self, index: int) -> None:
+        callback = self._on_pick
+        self._close()
+        if callback is not None:
+            callback(int(index))
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.grab_release()
+        except Exception:
+            pass
         try:
             self.destroy()
         except Exception:
@@ -918,6 +1049,7 @@ class GameStatsApp:
         self._history: list[tuple[int, int, int, int]] = []
         self._dialog: RRDialog | None = None
         self._overlay: Overlay | None = None
+        self._rank_picker: RankPicker | None = None
         self._events: "queue.Queue[str]" = queue.Queue()
         self._last_hotkey = 0.0
 
@@ -983,7 +1115,7 @@ class GameStatsApp:
         self._clear_root()
         self.account = None
         self.root.title("game_stats · вход")
-        self.root.geometry("440x600")
+        self.root.geometry("440x430")
         self.root.resizable(False, False)
 
         wrap = ctk.CTkFrame(self.root, fg_color="transparent")
@@ -1032,36 +1164,6 @@ class GameStatsApp:
                       height=32, font=small
                       ).grid(row=0, column=2, sticky="ew", padx=(4, 0))
 
-        # ---------------- значения RR по умолчанию ----------------
-        defaults = ctk.CTkFrame(wrap, fg_color=CARD, corner_radius=14)
-        defaults.pack(fill="x", pady=(18, 0))
-        ctk.CTkLabel(defaults, text="RR за матч по умолчанию",
-                     text_color=TEXT,
-                     font=ctk.CTkFont(family=FONT, size=11, weight="bold")
-                     ).pack(anchor="w", padx=14, pady=(12, 6))
-
-        line = ctk.CTkFrame(defaults, fg_color="transparent")
-        line.pack(fill="x", padx=14, pady=(0, 12))
-        line.columnconfigure(1, weight=1, uniform="rr")
-        line.columnconfigure(3, weight=1, uniform="rr")
-
-        self.login_win_var = tk.StringVar(
-            value=str(_to_int(self.cfg["settings"].get("rr_win"), 20)))
-        self.login_loss_var = tk.StringVar(
-            value=str(_to_int(self.cfg["settings"].get("rr_loss"), -16)))
-
-        ctk.CTkLabel(line, text="Победа", text_color=MUTED,
-                     font=ctk.CTkFont(family=FONT, size=10)
-                     ).grid(row=0, column=0, sticky="w")
-        ctk.CTkEntry(line, textvariable=self.login_win_var, height=30,
-                     fg_color=BG, border_color=BORDER_CLR, text_color=GREEN,
-                     justify="center").grid(row=0, column=1, sticky="ew", padx=(6, 14))
-        ctk.CTkLabel(line, text="Поражение", text_color=MUTED,
-                     font=ctk.CTkFont(family=FONT, size=10)
-                     ).grid(row=0, column=2, sticky="w")
-        ctk.CTkEntry(line, textvariable=self.login_loss_var, height=30,
-                     fg_color=BG, border_color=BORDER_CLR, text_color=RED,
-                     justify="center").grid(row=0, column=3, sticky="ew", padx=(6, 0))
 
         # ---------------- вход ----------------
         ctk.CTkButton(wrap, text="Войти", command=self.login, height=44,
@@ -1188,11 +1290,6 @@ class GameStatsApp:
         name = self._current_login_account()
         if name is None:
             return
-        win_default = _parse_delta(self.login_win_var.get())
-        loss_default = _parse_delta(self.login_loss_var.get())
-        self.cfg["settings"]["rr_win"] = 20 if win_default is None else win_default
-        self.cfg["settings"]["rr_loss"] = -16 if loss_default is None else loss_default
-        save_config(self.cfg)
         self.enter_account(name)
 
     # ================= главное окно =================
@@ -1251,15 +1348,19 @@ class GameStatsApp:
         ctk.CTkLabel(left, text="Ранг", text_color=MUTED,
                      font=ctk.CTkFont(family=FONT, size=10)
                      ).pack(anchor="w")
-        self.rank_menu = ctk.CTkOptionMenu(
-            left, values=RANKS, command=self._on_rank_change,
-            width=190, height=34,
-            fg_color=BG, button_color=CARD_HOVER, button_hover_color=BORDER_CLR,
-            dropdown_fg_color=CARD, dropdown_hover_color=CARD_HOVER,
-            text_color=TEXT, dropdown_text_color=TEXT,
-            font=ctk.CTkFont(family=FONT, size=12),
+
+        self.rank_btn = ctk.CTkButton(
+            left, text="", width=ICON_SIZE, height=ICON_SIZE, corner_radius=10,
+            fg_color=CARD_HOVER, hover_color=BORDER_CLR,
+            command=self.open_rank_picker,
         )
-        self.rank_menu.pack(anchor="w", pady=(6, 0))
+        self.rank_btn.pack(anchor="w", pady=(6, 0))
+
+        self.rank_name_lbl = ctk.CTkLabel(left, text="", text_color=MUTED,
+                                          font=ctk.CTkFont(family=FONT, size=10))
+        self.rank_name_lbl.pack(anchor="w", pady=(4, 0))
+
+        self._apply_rank_button()
 
         right = ctk.CTkFrame(inner, fg_color="transparent")
         right.pack(side="right")
@@ -1382,10 +1483,45 @@ class GameStatsApp:
 
     # ================= ранги и RR =================
 
-    def _on_rank_change(self, value: str) -> None:
+    def _apply_rank_button(self) -> None:
+        """Иконка текущего ранга; если файла нет — текстовое название."""
+        btn = getattr(self, "rank_btn", None)
+        if btn is None:
+            return
+        name = rank_name(self.rank_index)
+        icon = rank_icon(self.rank_index, ICON_SIZE)
+        try:
+            if icon is not None:
+                btn.configure(image=icon, text="",
+                              width=ICON_SIZE, height=ICON_SIZE)
+            else:
+                btn.configure(image=None, text=name, width=170, height=36,
+                              font=ctk.CTkFont(family=FONT, size=13, weight="bold"))
+        except Exception:
+            pass
+        self._set(getattr(self, "rank_name_lbl", None), name)
+
+    def open_rank_picker(self) -> None:
         if self.account is None:
             return
-        index = rank_to_index(value, self.rank_index)
+        picker = getattr(self, "_rank_picker", None)
+        if picker is not None:
+            try:
+                if picker.winfo_exists():
+                    picker.lift()
+                    picker.focus_force()
+                    return
+            except Exception:
+                pass
+        self._rank_picker = RankPicker(
+            self.root, self.rank_index, self._pick_rank,
+            anchor=getattr(self, "rank_btn", None),
+        )
+
+    def _pick_rank(self, index: int) -> None:
+        self._rank_picker = None
+        if self.account is None:
+            return
         self.rank_index, self.rr = normalize_rank_rr(index, self.rr)
         self._persist_account()
         self._refresh()
@@ -1402,19 +1538,13 @@ class GameStatsApp:
                 pass
             return
 
-        key = "rr_win" if win else "rr_loss"
-        default = _to_int(self.cfg["settings"].get(key), 20 if win else -16)
-        if win and default <= 0:
-            default = 20
-        if not win and default >= 0:
-            default = -16
-        self._dialog = RRDialog(self, win, default)
+        self._dialog = RRDialog(self, win)
 
     def apply_game(self, win: bool, delta: int) -> None:
         if self.account is None:
             return
         self._history.append((self.rank_index, self.rr, self.wins, self.losses))
-        before = rank_name(self.rank_index)
+        before_index, before = self.rank_index, rank_name(self.rank_index)
         self.rank_index, self.rr = apply_rr_change(self.rank_index, self.rr, delta)
         if win:
             self.wins += 1
@@ -1425,8 +1555,13 @@ class GameStatsApp:
         self._refresh()
 
         after = rank_name(self.rank_index)
-        text = (f"{'Победа' if win else 'Поражение'} {delta:+d} RR · "
-                f"{after} {self.rr} RR")
+        if self.rank_index > before_index:
+            head = "⬆ Повышение ранга"
+        elif self.rank_index < before_index:
+            head = "⬇ Понижение ранга"
+        else:
+            head = "Победа" if win else "Поражение"
+        text = f"{head} {delta:+d} RR · {after} {self.rr} RR"
         if before != after:
             text += f"  ({before} → {after})"
         self.status(text)
@@ -1479,16 +1614,19 @@ class GameStatsApp:
         self._set(getattr(self, "lbl_losses", None), str(self.losses))
         self._set(getattr(self, "lbl_winrate", None), winrate)
         self._set(getattr(self, "lbl_delta", None), f"{delta:+d}" if delta else "0")
-        self._set(getattr(self, "lbl_start", None),
-                  f"{rank_name(self.start_rank_index).split()[0]} {self.start_rr}")
-        self._set(getattr(self, "lbl_rr_big", None), str(self.rr))
-
-        menu = getattr(self, "rank_menu", None)
-        if menu is not None:
-            try:
-                menu.set(rank)
+        start_name = rank_name(self.start_rank_index)
+        lbl_start = getattr(self, "lbl_start", None)
+        if lbl_start is not None:
+            try:      # длинные названия («Бессмертный 2») уменьшаем, чтобы влезли
+                lbl_start.configure(font=ctk.CTkFont(
+                    family=FONT, size=20 if len(start_name) <= 9 else 14,
+                    weight="bold"))
             except Exception:
                 pass
+            self._set(lbl_start, start_name)
+        self._set(getattr(self, "lbl_rr_big", None), str(self.rr))
+
+        self._apply_rank_button()
 
         if self._overlay is not None:
             self._overlay.update_stats(games, self.wins, self.losses, rank, self.rr)
@@ -1644,15 +1782,25 @@ class GameStatsApp:
 
     def _clear_root(self) -> None:
         self._close_overlay()
+        self._close_rank_picker()
         self._dialog = None
-        for name in ("rank_menu", "status_label", "lbl_rr_big", "lbl_games",
-                     "lbl_wins", "lbl_losses", "lbl_winrate", "lbl_delta",
-                     "lbl_start", "alpha_slider", "login_menu", "login_info",
-                     "lock_var", "lock_check"):
+        for name in ("rank_btn", "rank_name_lbl", "status_label", "lbl_rr_big",
+                     "lbl_games", "lbl_wins", "lbl_losses", "lbl_winrate",
+                     "lbl_delta", "lbl_start", "alpha_slider", "login_menu",
+                     "login_info", "lock_var", "lock_check"):
             setattr(self, name, None)
         for child in list(self.root.winfo_children()):
             try:
                 child.destroy()
+            except Exception:
+                pass
+
+    def _close_rank_picker(self) -> None:
+        picker = getattr(self, "_rank_picker", None)
+        self._rank_picker = None
+        if picker is not None:
+            try:
+                picker.destroy()
             except Exception:
                 pass
 
@@ -1925,7 +2073,8 @@ class AccountDialog(ctk.CTkToplevel):
             return
         self._mark(self.rr_entry, False)
 
-        index, points = normalize_rank_rr(index, self._clamp_rr(index, points))
+        # 100 RR и больше — это уже следующая ступень, отдаём на откуп normalize
+        index, points = normalize_rank_rr(index, min(points, 9999))
         self.result = {"name": name, "rank_index": index, "rr": points}
         self._close()
 
